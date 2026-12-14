@@ -1082,14 +1082,21 @@ struct NowPlayingView: View {
 
     @ViewBuilder
     private var lyricsAnnotationButtonContents: some View {
-        if hasLyricsRomaji {
-            iPadPanelButton("", label: "罗马音",
-                            selected: settings.lyricsAnnotation == .romaji,
-                            customIcon: Image("LyricsRomaji").renderingMode(.template)) {
-                settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
+        if hasLyricsRomaji || hasLyricsFurigana {
+    iPadPanelButton("", label: "罗马音",
+                    selected: settings.lyricsAnnotation != .off,
+                    customIcon: Image("LyricsRomaji").renderingMode(.template)) {
+        switch settings.lyricsAnnotation {
+            case .off:
+                settings.lyricsAnnotation = hasLyricsRomaji ? .romaji : .furigana
+            case .romaji:
+                settings.lyricsAnnotation = hasLyricsFurigana ? .furigana : .off
+            case .furigana:
+                settings.lyricsAnnotation = .off
             }
-            .accessibilityValue(settings.lyricsAnnotation == .romaji ? "已显示" : "已隐藏")
-            .accessibilityHint("切换罗马音的显示")
+    }
+    .accessibilityValue(settings.lyricsAnnotation == .off ? "已隐藏" : "已显示")
+    .accessibilityHint("在罗马音、汉字读音与关闭之间切换")
             .accessibilityIdentifier("iPadLyricsRomajiButton")
         }
         if hasLyricsTranslation {
@@ -1110,6 +1117,10 @@ struct NowPlayingView: View {
             return !romaji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         } == true
     }
+
+    private var hasLyricsFurigana: Bool {
+    player.lyrics?.lines.contains { $0.furigana != nil } == true
+}
 
     private var hasLyricsTranslation: Bool {
         player.lyrics?.lines.contains { line in
