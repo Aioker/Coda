@@ -64,7 +64,7 @@ enum RubyAttributedString {
             // ratio: なみだ over 涙 would render two thirds the size of あじ
             // over 味, in the same line. Ruby is set at one size.
             let annotation = CTRubyAnnotationCreateWithAttributes(
-                .center, .auto, .before, ruby as CFString,
+                .center, .none, .before, ruby as CFString,
                 [
                     kCTFontAttributeName: rubyFont,
                     kCTForegroundColorAttributeName: style.rubyColor.faded(to: level),
