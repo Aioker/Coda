@@ -77,8 +77,6 @@ struct KaraokeGlyphRenderer {
     private var attributed: NSAttributedString?
     private var timing: [LyricTimingTextAttribute] = []
     private var ranges: [NSRange] = []
-    /// Estimated ruby width per range, in points; 0 when unannotated.
-    private var rubyWidths: [CGFloat] = []
     private var size: CGFloat = 0
 
     mutating func update(line: LyricLine, words: [LyricWord], segments: [RubySegment],
@@ -100,7 +98,6 @@ struct KaraokeGlyphRenderer {
             timing = [] // Unmatched source must never illuminate unrelated characters.
         }
         ranges = []
-        rubyWidths = []
         var location = 0
         for segment in segments {
             // Keep a ruby annotation and its base together to avoid tearing readings.
@@ -108,8 +105,6 @@ struct KaraokeGlyphRenderer {
             for piece in pieces {
                 let length = (piece as NSString).length
                 ranges.append(NSRange(location: location, length: length))
-                // Kana are full-width, so the reading is roughly this wide.
-                rubyWidths.append(segment.ruby.map { CGFloat($0.count) * size * style.rubyScale } ?? 0)
                 location += length
             }
         }
@@ -215,18 +210,15 @@ struct KaraokeGlyphRenderer {
         let fitted = RubyAttributedString.fittedSize(string, width: bounds.width)
         let height = max(bounds.height, ceil(fitted.height))
         let width = bounds.width
-        // Ruby wider than its base overhangs into the margin; give the
-        // bitmap room on both sides so line-edge readings are not clipped.
-        let pad = ceil(size)
-        guard width.isFinite, height.isFinite, width + pad * 2 < 8192, height < 16384,
-              let bitmap = CGContext(data: nil, width: Int(ceil((width + pad * 2) * scale)), height: Int(ceil(height * scale)),
+        guard width.isFinite, height.isFinite, width < 8192, height < 16384,
+              let bitmap = CGContext(data: nil, width: Int(ceil(width * scale)), height: Int(ceil(height * scale)),
                 bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
         bitmap.scaleBy(x: scale, y: scale)
         bitmap.textMatrix = .identity
         let framesetter = CTFramesetterCreateWithAttributedString(string)
         let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0),
-            CGPath(rect: CGRect(x: pad, y: 0, width: width, height: height), transform: nil), nil)
+            CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil), nil)
         CTFrameDraw(frame, bitmap)
         guard let image = bitmap.makeImage() else { return [] }
         let lines = CTFrameGetLines(frame) as! [CTLine]
@@ -248,63 +240,28 @@ struct KaraokeGlyphRenderer {
             let bottom = index == lines.count - 1 ? 0 : max(0, origin.y - descent - 1)
             let lineRange = CTLineGetStringRange(line)
             let nsLine = NSRange(location: lineRange.location, length: lineRange.length)
-            for (rangeIndex, range) in ranges.enumerated() {
+            for range in ranges {
                 let intersection = NSIntersectionRange(range, nsLine)
                 guard intersection.length > 0,
                       !(string.string as NSString).substring(with: intersection).allSatisfy(\.isWhitespace) else { continue }
                 let first = CTLineGetOffsetForStringIndex(line, intersection.location, nil) + origin.x
                 let last = CTLineGetOffsetForStringIndex(line, NSMaxRange(intersection), nil) + origin.x
-                let baseLeft = floor(min(first, last) * scale)
-                let baseRight = ceil(max(first, last) * scale)
-                // A reading wider than its base is centred over it and
-                // overhangs both sides; widen the tile to keep it whole.
-                let rubyWidth = rangeIndex < rubyWidths.count ? rubyWidths[rangeIndex] : 0
-                let overhang = rubyWidth > 0
-                    ? max(0, (rubyWidth - abs(last - first)) / 2 + 1) * scale : 0
-                let left = max(0, baseLeft - overhang)
-                let right = min(CGFloat(image.width), baseRight + overhang)
+                let left = max(0, floor(min(first, last) * scale))
+                let right = min(CGFloat(image.width), ceil(max(first, last) * scale))
                 let crop = CGRect(x: left, y: floor((height - top) * scale),
                                   width: right - left, height: ceil((top - bottom) * scale))
-                guard crop.width > 0, crop.height > 0, var piece = image.cropping(to: crop) else { continue }
-                if overhang > 0 {
-                    // The widened columns may hold the neighbouring glyph's
-                    // edge below the ruby band; clear it so it is not drawn
-                    // twice on this tile's timing.
-                    piece = Self.clearingBelowRubyBand(piece, leftPad: baseLeft - left,
-                                                       rightPad: right - baseRight,
-                                                       band: ceil(size * 0.7 * scale)) ?? piece
-                }
+                guard crop.width > 0, crop.height > 0, let piece = image.cropping(to: crop) else { continue }
                 let indices = characterRanges.indices.filter {
                     NSIntersectionRange(characterRanges[$0], intersection).length > 0
                 }
                 let times = indices.compactMap { $0 < timing.count ? timing[$0] : nil }
                 result.append(Tile(image: piece,
-                    rect: CGRect(x: bounds.minX + crop.minX / scale - pad, y: bounds.maxY - crop.maxY / scale,
+                    rect: CGRect(x: bounds.minX + crop.minX / scale, y: bounds.maxY - crop.maxY / scale,
                                  width: crop.width / scale, height: crop.height / scale), timings: times))
             }
             top = bottom
         }
         return result
-    }
-    /// Erases the side columns of a widened tile below the ruby band.
-    private static func clearingBelowRubyBand(_ piece: CGImage, leftPad: CGFloat,
-                                              rightPad: CGFloat, band: CGFloat) -> CGImage? {
-        let width = piece.width, height = piece.height
-        guard width > 0, height > 0,
-              let bitmap = CGContext(data: nil, width: width, height: height,
-                    bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        bitmap.draw(piece, in: CGRect(x: 0, y: 0, width: width, height: height))
-        // Context origin is bottom-left; the ruby band is the top strip.
-        let clearHeight = max(0, CGFloat(height) - band)
-        if leftPad > 0 {
-            bitmap.clear(CGRect(x: 0, y: 0, width: leftPad, height: clearHeight))
-        }
-        if rightPad > 0 {
-            bitmap.clear(CGRect(x: CGFloat(width) - rightPad, y: 0,
-                                width: rightPad, height: clearHeight))
-        }
-        return bitmap.makeImage()
     }
 }
 
