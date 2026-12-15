@@ -1408,14 +1408,19 @@ struct LyricMainText: View {
     var body: some View {
         let words = line.words ?? []
         let wordTimed = verbatim && !words.isEmpty
-        let karaoke = isActive && wordTimed
+        // Furigana wider than its kanji overhangs the glyph tile the karaoke
+        // wipe slices by, so the reading gets clipped on the sung line.
+        // Show the annotated line whole and bright instead, like the
+        // romanization line, and skip the per-character wipe.
+        let furigana = SettingsManager.shared.lyricsAnnotation == .furigana && line.furigana != nil
+        let karaoke = isActive && wordTimed && !furigana
         // The same static Core Text typesetting owns row geometry in both
         // modes: SwiftUI's Text may wrap elsewhere, so the line would rewrap
         // when it activates. The resting ink also keeps one color; brightening
         // it while it fades out would flash the unsung words.
         LyricText(
             line: line, size: size, weight: weight,
-            color: .white.opacity(isActive && !wordTimed ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
+            color: .white.opacity(isActive && (!wordTimed || furigana) ? 1 : (verbatim ? min(inactiveOpacity, 0.25) : inactiveOpacity)),
             coreTextLayout: wordTimed
         )
         .opacity(karaoke ? 0 : 1)
