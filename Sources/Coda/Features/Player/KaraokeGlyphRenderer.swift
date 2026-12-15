@@ -75,13 +75,29 @@ struct KaraokeGlyphRenderer {
     private var tiles: [Tile] = []
     private var cachedBounds: CGRect = .null
     private var attributed: NSAttributedString?
+    /// Ruby-only layer: base glyphs transparent, readings opaque.
+    private var attributedRuby: NSAttributedString?
     private var timing: [LyricTimingTextAttribute] = []
     private var ranges: [NSRange] = []
+    /// Estimated ruby width per range, in points; 0 when unannotated.
+    private var rubyWidths: [CGFloat] = []
     private var size: CGFloat = 0
 
     mutating func update(line: LyricLine, words: [LyricWord], segments: [RubySegment],
                          style: RubyAttributedString.Style) {
-        attributed = RubyAttributedString.make(segments, style: style)
+        // Two layers so a reading wider than its kanji can be tiled wider
+        // than the glyph without dragging the neighbouring glyph along:
+        // the base layer hides the ruby, the ruby layer hides the base.
+        var baseStyle = style
+        baseStyle.rubyColor = .clear
+        attributed = RubyAttributedString.make(segments, style: baseStyle)
+        if segments.contains(where: { $0.ruby != nil }) {
+            var rubyStyle = style
+            rubyStyle.color = .clear
+            attributedRuby = RubyAttributedString.make(segments, style: rubyStyle)
+        } else {
+            attributedRuby = nil
+        }
         size = style.size
         cachedBounds = .null
         tiles = []
@@ -98,6 +114,7 @@ struct KaraokeGlyphRenderer {
             timing = [] // Unmatched source must never illuminate unrelated characters.
         }
         ranges = []
+        rubyWidths = []
         var location = 0
         for segment in segments {
             // Keep a ruby annotation and its base together to avoid tearing readings.
@@ -105,6 +122,7 @@ struct KaraokeGlyphRenderer {
             for piece in pieces {
                 let length = (piece as NSString).length
                 ranges.append(NSRange(location: location, length: length))
+                rubyWidths.append(segment.ruby.map { CGFloat($0.count) * size * style.rubyScale } ?? 0)
                 location += length
             }
         }
@@ -143,7 +161,10 @@ struct KaraokeGlyphRenderer {
             cachedBounds = bounds
             cachedScale = tileScale
             lastPhases = []
-            tiles = makeTiles(attributed, bounds: bounds, scale: tileScale)
+            tiles = makeTiles(attributed, bounds: bounds, scale: tileScale, rubyLayer: false)
+            if let attributedRuby {
+                tiles += makeTiles(attributedRuby, bounds: bounds, scale: tileScale, rubyLayer: true)
+            }
         }
         guard !tiles.isEmpty else {
             RubyAttributedString.draw(attributed, in: bounds, context: context)
@@ -206,19 +227,22 @@ struct KaraokeGlyphRenderer {
         colors: [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0)] as CFArray,
         locations: [0, 1])!
 
-    private func makeTiles(_ string: NSAttributedString, bounds: CGRect, scale: CGFloat) -> [Tile] {
+    private func makeTiles(_ string: NSAttributedString, bounds: CGRect, scale: CGFloat, rubyLayer: Bool) -> [Tile] {
         let fitted = RubyAttributedString.fittedSize(string, width: bounds.width)
         let height = max(bounds.height, ceil(fitted.height))
         let width = bounds.width
-        guard width.isFinite, height.isFinite, width < 8192, height < 16384,
-              let bitmap = CGContext(data: nil, width: Int(ceil(width * scale)), height: Int(ceil(height * scale)),
+        // Ruby wider than its base overhangs into the margin; give the
+        // bitmap room on both sides so line-edge readings are not clipped.
+        let pad = ceil(size)
+        guard width.isFinite, height.isFinite, width + pad * 2 < 8192, height < 16384,
+              let bitmap = CGContext(data: nil, width: Int(ceil((width + pad * 2) * scale)), height: Int(ceil(height * scale)),
                 bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
         bitmap.scaleBy(x: scale, y: scale)
         bitmap.textMatrix = .identity
         let framesetter = CTFramesetterCreateWithAttributedString(string)
         let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0),
-            CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil), nil)
+            CGPath(rect: CGRect(x: pad, y: 0, width: width, height: height), transform: nil), nil)
         CTFrameDraw(frame, bitmap)
         guard let image = bitmap.makeImage() else { return [] }
         let lines = CTFrameGetLines(frame) as! [CTLine]
@@ -240,14 +264,20 @@ struct KaraokeGlyphRenderer {
             let bottom = index == lines.count - 1 ? 0 : max(0, origin.y - descent - 1)
             let lineRange = CTLineGetStringRange(line)
             let nsLine = NSRange(location: lineRange.location, length: lineRange.length)
-            for range in ranges {
+            for (rangeIndex, range) in ranges.enumerated() {
                 let intersection = NSIntersectionRange(range, nsLine)
                 guard intersection.length > 0,
                       !(string.string as NSString).substring(with: intersection).allSatisfy(\.isWhitespace) else { continue }
+                let rubyWidth = rangeIndex < rubyWidths.count ? rubyWidths[rangeIndex] : 0
+                // The ruby layer only carries annotated ranges, widened to
+                // fit the whole reading; the base layer keeps glyph tiles.
+                if rubyLayer && rubyWidth == 0 { continue }
                 let first = CTLineGetOffsetForStringIndex(line, intersection.location, nil) + origin.x
                 let last = CTLineGetOffsetForStringIndex(line, NSMaxRange(intersection), nil) + origin.x
-                let left = max(0, floor(min(first, last) * scale))
-                let right = min(CGFloat(image.width), ceil(max(first, last) * scale))
+                let overhang = rubyLayer
+                    ? max(0, (rubyWidth - abs(last - first)) / 2 + 1) * scale : 0
+                let left = max(0, floor(min(first, last) * scale) - overhang)
+                let right = min(CGFloat(image.width), ceil(max(first, last) * scale) + overhang)
                 let crop = CGRect(x: left, y: floor((height - top) * scale),
                                   width: right - left, height: ceil((top - bottom) * scale))
                 guard crop.width > 0, crop.height > 0, let piece = image.cropping(to: crop) else { continue }
@@ -256,7 +286,7 @@ struct KaraokeGlyphRenderer {
                 }
                 let times = indices.compactMap { $0 < timing.count ? timing[$0] : nil }
                 result.append(Tile(image: piece,
-                    rect: CGRect(x: bounds.minX + crop.minX / scale, y: bounds.maxY - crop.maxY / scale,
+                    rect: CGRect(x: bounds.minX + crop.minX / scale - pad, y: bounds.maxY - crop.maxY / scale,
                                  width: crop.width / scale, height: crop.height / scale), timings: times))
             }
             top = bottom
